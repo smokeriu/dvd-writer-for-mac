@@ -1,0 +1,16 @@
+# Local build products and packaged releases
+/build/
+/dist/
+*.o
+*.app/
+*.dSYM/
+*.dmg
+
+# Xcode's local build data and per-user settings
+/DerivedData/
+xcuserdata/
+*.xcuserstate
+
+# macOS filesystem metadata
+.DS_Store
+._*
