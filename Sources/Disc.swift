@@ -25,7 +25,7 @@ struct Disc: Identifiable {
     try UDFVolume(reader: SectorReader(raw), session: session, last: last)
   }
 
-  func append(_ files: [URL], update: @escaping (String) -> Void) throws {
+  func append(_ files: [URL], update: @escaping (String) -> Void) throws -> Disc {
     guard let mount, writable else { throw DiscError("请选择已挂载且可追加的 UDF DVD-R。") }
     let activity = ProcessInfo.processInfo.beginActivity(
       options: [.idleSystemSleepDisabled, .userInitiated], reason: "DVD 追加刻录")
@@ -86,7 +86,7 @@ struct Disc: Identifiable {
         try require(oldNames.isSubset(of: actual), "追加已写入，但读回时旧目录项不完整。")
         update("正在从光盘读回新增文件并校验 SHA-256")
         try image.verify(on: url)
-        return
+        return disc
       }
       Thread.sleep(forTimeInterval: 1)
     } while Date() < until
