@@ -128,11 +128,12 @@ import Combine
     panel.message = "选择要追加到光盘根目录的文件或文件夹"
     if panel.runModal() == .OK, selected == disc.id { add(panel.urls) }
   }
-  func burn() {
+  func burn(_ options: BurnOptions) {
     guard !busy, let disc, disc.writable, !queue.isEmpty else { return }
     let alert = NSAlert()
     alert.messageText = "追加到「\(disc.name)」（\(disc.device)）？"
-    alert.informativeText = "将向 DVD-R 永久写入 \(queue.count) 个所选项目，并读回校验。写入期间请保持光驱连接。"
+    let completion = options.eject ? "成功后自动弹出光盘。" : "完成后保留光盘。"
+    alert.informativeText = "将向 DVD-R 永久写入 \(queue.count) 个所选项目。\(options.verification.explanation)\(completion)请保持光驱连接。"
     alert.addButton(withTitle: "追加写入")
     alert.addButton(withTitle: "取消")
     guard alert.runModal() == .alertFirstButtonReturn, !busy, selected == disc.id else { return }
@@ -145,26 +146,45 @@ import Combine
     Task {
       if let reader { _ = await reader.result.result }
       do {
-        let verified = try await Task.detached {
-          try disc.append(urls) { text in
+        let outcome = try await Task.detached {
+          try disc.append(urls, options: options) { text in
             DispatchQueue.main.async { self.status = text }
           }
         }.value
-        queues[disc.id] = nil
-        // Recording can create a new media ID. Follow only the verified remount.
-        selected = verified.id
-        queueSelection = []
-        queueTab = false
-        status = "追加完成，新增文件已读回校验。"
+        finishBurn(on: disc, verification: options.verification, outcome: outcome)
       } catch {
         problem = error.localizedDescription
-        status = "本次追加未通过完整校验。"
+        status = "本次追加未能正常完成。"
       }
       AppDelegate.recording = false
       busy = false
       refresh()
     }
   }
+
+  func finishBurn(on original: Disc, verification: Verification, outcome: BurnOutcome) {
+    queues[original.id] = nil
+    selected = nil
+    resetBrowser()
+    switch outcome {
+    case .ejected:
+      status = "\(verification.completion)，已弹出「\(original.name)」。"
+    case .retained(let mounted):
+      selected = mounted.id
+      status = "\(verification.completion)。"
+    case .ejectFailed(let mounted, let error):
+      selected = mounted?.id
+      status = "\(verification.completion)，自动弹出失败。"
+      problem = "\(status)\n\(error)\n请手动弹出，无需重复写入。"
+    case .verificationFailed(let error):
+      status = "写入完成，\(verification.title)未通过。"
+      problem = "\(status)\n\(error)\n请检查光盘内容，避免重复写入。"
+    case .mountFailed(let error):
+      status = verification == .files ? "写入完成，未能挂载并校验文件。" : "\(verification.completion)，未能重新挂载。"
+      problem = "\(status)\n\(error)"
+    }
+  }
+
   func eject() {
     guard !busy, let disc else { return }
     busy = true

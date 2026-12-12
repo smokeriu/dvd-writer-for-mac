@@ -44,9 +44,10 @@ struct RecordedItem {
 struct SessionImage {
   let url: URL
   let blocks: Int
-  let items: [RecordedItem]
+  let items: [RecordedItem]?
 
   func verify(on volume: URL) throws {
+    guard let items, !items.isEmpty else { throw DiscError("缺少文件校验清单。") }
     for item in items {
       let url = volume.appendingPathComponent(item.path)
       if let digest = item.digest {
@@ -70,7 +71,7 @@ final class SessionWriter {
   let volume: UDFVolume, start: Int, limit: Int
   private let out: FileHandle
   private var table: [Int], nextUID: Int, files = 0, dirs = 0
-  private var items: [RecordedItem] = []
+  private var items: [RecordedItem]?
   private var cursor = 0
 
   private init(volume: UDFVolume, start: Int, free: Int, out: FileHandle) throws {
@@ -85,7 +86,9 @@ final class SessionWriter {
     limit = min(free, volume.partition + volume.partitionLength - start)
   }
 
-  static func make(volume: UDFVolume, start: Int, free: Int, sources: [URL], output: URL) throws
+  static func make(
+    volume: UDFVolume, start: Int, free: Int, sources: [URL], output: URL, hashFiles: Bool
+  ) throws
     -> SessionImage
   {
     try require(!sources.isEmpty, "请选择要追加的文件。")
@@ -94,6 +97,7 @@ final class SessionWriter {
     let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     do {
       let writer = try SessionWriter(volume: volume, start: start, free: free, out: handle)
+      if hashFiles { writer.items = [] }
       try writer.write(sources)
       try handle.synchronize()
       try handle.close()
@@ -215,7 +219,7 @@ final class SessionWriter {
         if record[18] & 2 != 0 { try addLink(to: &entry) }
       }
       try writeDirectory(&entry, records: records, id: id)
-      items.append(RecordedItem(path: path, digest: nil))
+      items?.append(RecordedItem(path: path, digest: nil))
     } else {
       files += 1
       let expected = attr.fileSize ?? -1
@@ -232,12 +236,12 @@ final class SessionWriter {
       try require(
         fstat(fd, &before) == 0 && (before.st_mode & S_IFMT) == S_IFREG
           && before.st_size == expected, "准备时文件类型或大小已改变：" + path)
-      var sha = SHA256()
+      var sha = items == nil ? nil : SHA256()
       var total = 0
       while let chunk = try input.read(upToCount: 1024 * 1024), !chunk.isEmpty {
         total += chunk.count
         try require(total <= expected, "文件在准备期间发生变化：\(path)")
-        sha.update(data: chunk)
+        sha?.update(data: chunk)
         try out.write(contentsOf: chunk)
       }
       var after = stat()
@@ -251,7 +255,7 @@ final class SessionWriter {
       try fill(&entry, length: total, data: nil, addr: addr, location: id, touch: false)
       table[id] = physical
       try append(entry)
-      items.append(RecordedItem(path: path, digest: Data(sha.finalize())))
+      if let sha { items?.append(RecordedItem(path: path, digest: Data(sha.finalize()))) }
     }
     return try fid(url.lastPathComponent, id: id, uid: uid, flags: directory ? 2 : 0)
   }

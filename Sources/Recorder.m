@@ -1,4 +1,4 @@
-#import "Optical.h"
+#import "PacketRecorder.h"
 #import "OpticalService.h"
 #import <IOKit/IOKitLib.h>
 #import <IOKit/IOCFPlugIn.h>
@@ -19,11 +19,6 @@ static void put32(uint8_t *p, uint32_t value) {
     p[3] = value;
 }
 
-// MMC commands are sent only through an exclusive optical authoring device connection.
-@interface PacketRecorder : NSObject
-@property SCSITaskDeviceInterface **device;
-@property BOOL submittedData;
-@end
 @implementation PacketRecorder
 - (size_t)command:(uint8_t *)cdb length:(int)length buffer:(void *)buf size:(size_t)size direction:(int)dir {
     SCSITaskInterface **task = (*_device)->CreateSCSITask(_device);
@@ -42,9 +37,9 @@ static void put32(uint8_t *p, uint32_t value) {
         UInt64 transferred = 0;
         IOReturn result = (*task)->ExecuteTaskSync(task, &sense, &status, &transferred);
         const uint8_t *s = (const uint8_t *)&sense;
-        check(result == kIOReturnSuccess && status == kSCSITaskStatus_GOOD,
-              [NSString stringWithFormat:@"光驱指令 %02X 失败（IO %08X，状态 %02X，Sense %X/%02X/%02X）。",
-                                         cdb[0], result, status, s[2] & 15, s[12], s[13]]);
+        if (result != kIOReturnSuccess || status != kSCSITaskStatus_GOOD)
+            check(NO, [NSString stringWithFormat:@"光驱指令 %02X 失败（IO %08X，状态 %02X，Sense %X/%02X/%02X）。",
+                                                 cdb[0], result, status, s[2] & 15, s[12], s[13]]);
         if (dir == kSCSIDataTransfer_FromInitiatorToTarget)
             check(transferred == size, @"光驱未接收完整的数据包。");
         return transferred;
@@ -147,16 +142,71 @@ static void put32(uint8_t *p, uint32_t value) {
     uint8_t closeBorder[10] = {0x5b, 0, 2};
     [self command:closeBorder length:10 buffer:NULL size:0 direction:kSCSIDataTransfer_NoDataTransfer];
 }
+
+- (void)verify:(NSFileHandle *)file blocks:(NSInteger)blocks start:(NSInteger)start
+        update:(void (^)(NSString *))update {
+    uint8_t expected[16 * 2048], actual[16 * 2048];
+    uint8_t read[10] = {0x28};
+    read[8] = 16;
+    int prior = 0;
+    update(@"正在比对新区段扇区 · 0%");
+    for (NSInteger b = 0; b < blocks; b += 16) {
+        check(pread(file.fileDescriptor, expected, sizeof(expected), b * 2048) == sizeof(expected),
+              @"无法读取本地校验镜像。");
+        put32(read + 2, (uint32_t)(start + b));
+        size_t count = [self command:read length:10 buffer:actual size:sizeof(actual)
+                           direction:kSCSIDataTransfer_FromTargetToInitiator];
+        if (count != sizeof(actual) || memcmp(actual, expected, sizeof(actual)))
+            check(NO, [NSString stringWithFormat:@"扇区 %ld–%ld 读回不完整或与本地镜像不一致。",
+                                                 (long)(start + b), (long)(start + b + 15)]);
+        int percent = (int)((b + 16) * 100 / blocks);
+        if (percent != prior) {
+            update([NSString stringWithFormat:@"正在比对新区段扇区 · %d%%", percent]);
+            prior = percent;
+        }
+    }
+}
+
+- (void)record:(NSFileHandle *)file blocks:(NSInteger)blocks start:(NSInteger)start
+          last:(NSInteger)last vat:(NSData *)vat verifySectors:(BOOL)verifySectors
+         eject:(BOOL)eject update:(void (^)(NSString *))update {
+    uint8_t prevent[6] = {0x1e, 0, 0, 0, 1}, allow[6] = {0x1e};
+    [self command:prevent length:6 buffer:NULL size:0 direction:kSCSIDataTransfer_NoDataTransfer];
+    @try {
+        [self run:file blocks:blocks start:start last:last vat:vat update:update];
+        if (verifySectors) {
+            self.stage = DWRecordStageVerifying;
+            [self verify:file blocks:blocks start:start update:update];
+        }
+        if (eject)
+            self.stage = DWRecordStageEjecting;
+    } @finally {
+        @try {
+            [self command:allow length:6 buffer:NULL size:0 direction:kSCSIDataTransfer_NoDataTransfer];
+        } @catch (NSException *error) {
+            // Preserve the original write/verification error if cleanup also fails.
+            if (self.stage == DWRecordStageEjecting)
+                @throw;
+        }
+    }
+    if (eject) {
+        update(@"正在弹出光盘…");
+        // START STOP UNIT, LoEj=1, Start=0. Eject before macOS can remount.
+        uint8_t unload[6] = {0x1b, 0, 0, 0, 2};
+        [self command:unload length:6 buffer:NULL size:0 direction:kSCSIDataTransfer_NoDataTransfer];
+    }
+}
 @end
 
 NSString *DWRecord(NSString *bsd, NSNumber *mediaID, NSInteger start, NSInteger last, NSData *vat,
-                   NSURL *image, NSInteger blocks, void (^update)(NSString *)) {
+                   NSURL *image, NSInteger blocks, BOOL verifySectors, BOOL eject,
+                   DWRecordStage *stage, void (^update)(NSString *)) {
     uint64_t identity = 0;
     io_service_t io = DWCopyDrive(bsd, &identity);
     IOCFPlugInInterface **plugin = NULL;
     MMCDeviceInterface **mmc = NULL;
     SCSITaskDeviceInterface **device = NULL;
-    BOOL exclusive = NO, locked = NO;
+    BOOL exclusive = NO;
     PacketRecorder *recorder = [PacketRecorder new];
     @try {
         check(io && identity == mediaID.unsignedLongLongValue, @"介质已更换，请刷新光盘。");
@@ -177,24 +227,16 @@ NSString *DWRecord(NSString *bsd, NSNumber *mediaID, NSInteger start, NSInteger 
               @"光驱正在使用中，请关闭正在读取光盘的程序。");
         exclusive = YES;
         recorder.device = device;
-        uint8_t prevent[6] = {0x1e, 0, 0, 0, 1};
-        [recorder command:prevent length:6 buffer:NULL size:0 direction:kSCSIDataTransfer_NoDataTransfer];
-        locked = YES;
-        [recorder run:file blocks:blocks start:start last:last vat:vat update:update];
+        [recorder record:file blocks:blocks start:start last:last vat:vat verifySectors:verifySectors
+                   eject:eject update:update];
         return nil;
     } @catch (NSException *error) {
         NSString *reason = error.reason ?: @"刻录出现异常。";
-        if (recorder.submittedData)
+        *stage = recorder.stage;
+        if (recorder.stage == DWRecordStageWriting && recorder.submittedData)
             return [reason stringByAppendingString:@" 已向光驱提交数据，请重新读盘检查区段状态。"];
         return reason;
     } @finally {
-        if (locked) {
-            uint8_t allow[6] = {0x1e};
-            @try {
-                [recorder command:allow length:6 buffer:NULL size:0 direction:kSCSIDataTransfer_NoDataTransfer];
-            } @catch (NSException *ignored) {
-            }
-        }
         if (exclusive)
             (*device)->ReleaseExclusiveAccess(device);
         if (device)

@@ -1,5 +1,63 @@
 import Foundation
 
+enum Verification: String, CaseIterable {
+  case skip, sectors, files
+
+  var title: String {
+    switch self {
+    case .skip: return "不校验"
+    case .sectors: return "扇区比对"
+    case .files: return "文件校验"
+    }
+  }
+
+  var explanation: String {
+    switch self {
+    case .skip: return "写入后不读回校验，无法确认盘上文件是否完整。"
+    case .sectors: return "写入后直接读回新区段，逐扇区与本地镜像比对。"
+    case .files: return "写入后重新挂载光盘，检查目录并逐个核对新增文件的 SHA-256。"
+    }
+  }
+
+  var completion: String {
+    switch self {
+    case .skip: return "写入完成，未读回校验"
+    case .sectors: return "写入完成，扇区比对通过"
+    case .files: return "写入完成，文件校验通过"
+    }
+  }
+}
+
+// Every outcome here means the drive successfully closed the new session.
+enum BurnOutcome {
+  case ejected
+  case retained(Disc)
+  case ejectFailed(Disc?, String)
+  case verificationFailed(String)
+  case mountFailed(String)
+}
+
+struct BurnOptions {
+  let verification: Verification
+  let eject: Bool
+  var directEject: Bool { eject && verification != .files }
+
+  func afterRecording(
+    remount: () throws -> Disc, verifyFiles: (Disc) throws -> Void,
+    ejectMedia: (Disc) -> String?
+  ) -> BurnOutcome {
+    if directEject { return .ejected }
+    let mounted: Disc
+    do { mounted = try remount() } catch { return .mountFailed(error.localizedDescription) }
+    if verification == .files {
+      do { try verifyFiles(mounted) } catch { return .verificationFailed(error.localizedDescription) }
+    }
+    guard eject else { return .retained(mounted) }
+    if let error = ejectMedia(mounted) { return .ejectFailed(mounted, error) }
+    return .ejected
+  }
+}
+
 struct Disc: Identifiable {
   let id: UInt64, driveID: UInt64, device: String, mount: URL?, format: String, type: String,
     writable: Bool
@@ -25,7 +83,9 @@ struct Disc: Identifiable {
     try UDFVolume(reader: SectorReader(raw), session: session, last: last)
   }
 
-  func append(_ files: [URL], update: @escaping (String) -> Void) throws -> Disc {
+  func append(_ files: [URL], options: BurnOptions, update: @escaping (String) -> Void) throws
+    -> BurnOutcome
+  {
     guard let mount, writable else { throw DiscError("请选择已挂载且可追加的 UDF DVD-R。") }
     let activity = ProcessInfo.processInfo.beginActivity(
       options: [.idleSystemSleepDisabled, .userInitiated], reason: "DVD 追加刻录")
@@ -43,7 +103,7 @@ struct Disc: Identifiable {
     update("正在准备本次写入的文件和目录")
     let image = try SessionWriter.make(
       volume: source, start: next, free: free, sources: files,
-      output: temp.appendingPathComponent("session.bin"))
+      output: temp.appendingPathComponent("session.bin"), hashFiles: options.verification == .files)
     guard
       let fresh = Self.all().first(where: {
         $0.id == id && $0.device == device && $0.mount == mount && $0.writable
@@ -64,33 +124,46 @@ struct Disc: Identifiable {
         throw error
       }
     }
+    var stage = DWRecordStage.writing
     if let error = DWRecord(
-      device, NSNumber(value: id), next, last, source.vatEntry, image.url, image.blocks, update)
+      device, NSNumber(value: id), next, last, source.vatEntry, image.url, image.blocks,
+      options.verification == .sectors, options.directEject, &stage, update)
     {
+      if stage == .ejecting { return .ejectFailed(nil, error) }
+      if stage == .verifying { return .verificationFailed(error) }
       if Self.all().contains(where: { $0.id == id && $0.mount == nil }) {
         try? diskutil(["mount", "/dev/" + device])
       }
       throw DiscError(error)
     }
-    update("正在等待光盘重新挂载")
-    let until = Date().addingTimeInterval(120)
-    repeat {
-      for disc in Self.all()
-      where disc.driveID == driveID && disc.session == next && disc.count == count + 1 {
-        guard let url = disc.mount else { continue }
+    return options.afterRecording(
+      remount: {
+        update("正在等待光盘重新挂载")
+        let until = Date().addingTimeInterval(120)
+        repeat {
+          if let disc = Self.all().first(where: {
+            $0.driveID == driveID && $0.session == next && $0.count == count + 1
+              && $0.last == next + image.blocks - 1 && $0.mount != nil
+          }) { return disc }
+          Thread.sleep(forTimeInterval: 1)
+        } while Date() < until
+        throw DiscError("两分钟内未挂载新区段。请重新插入光盘检查内容。")
+      },
+      verifyFiles: { disc in
+        guard let url = disc.mount else { throw DiscError("光盘未挂载。") }
         let updated = try disc.udf()
         try require(
-          disc.last == next + image.blocks - 1 && updated.partition == source.partition
-            && updated.vatHeader.number(132, 4) == source.previousVAT, "追加已写入，但新目录的区段链接校验失败。")
+          updated.partition == source.partition
+            && updated.vatHeader.number(132, 4) == source.previousVAT, "新目录的区段链接校验失败。")
         let actual = Set(try FileManager.default.contentsOfDirectory(atPath: url.path).map(folded))
         try require(oldNames.isSubset(of: actual), "追加已写入，但读回时旧目录项不完整。")
         update("正在从光盘读回新增文件并校验 SHA-256")
         try image.verify(on: url)
-        return disc
-      }
-      Thread.sleep(forTimeInterval: 1)
-    } while Date() < until
-    throw DiscError("光驱已完成写入，但未在两分钟内挂载新区段。请重新插入光盘检查内容，再决定是否继续写入。")
+      },
+      ejectMedia: { disc in
+        update("校验通过，正在弹出光盘…")
+        return DWEjectMedia(disc.device, disc.id)
+      })
   }
 
   private func diskutil(_ args: [String]) throws {

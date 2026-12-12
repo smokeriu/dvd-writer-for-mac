@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 @main enum LibraryTests {
@@ -86,5 +87,81 @@ import Foundation
     model.updateDiscs([])
     assert(model.pending(for: second).isEmpty && model.selected == nil)
     print("通过：主页选盘、同名多盘切换、目录读取、队列隔离、移除换盘、只读和重新挂载")
+
+    // The remount can change both the media ID and the device name.
+    let remounted = try disc(5, "disk12")
+    for mode in Verification.allCases {
+      for automatic in [false, true] {
+        let options = BurnOptions(verification: mode, eject: automatic)
+        var steps = [String]()
+        let outcome = options.afterRecording(
+          remount: {
+            steps.append("mount")
+            return remounted
+          },
+          verifyFiles: { disc in
+            assert(disc.id == remounted.id)
+            steps.append("verify")
+          },
+          ejectMedia: { disc in
+            assert(disc.id == remounted.id && disc.device == remounted.device)
+            steps.append("eject")
+            return nil
+          })
+        if mode == .files {
+          assert(steps == (automatic ? ["mount", "verify", "eject"] : ["mount", "verify"]))
+        } else {
+          assert(steps == (automatic ? [] : ["mount"]))
+        }
+        let library = Library()
+        library.finishBurn(on: first, verification: mode, outcome: outcome)
+        assert(library.selected == (automatic ? nil : remounted.id))
+        assert(library.status.contains("已弹出") == automatic)
+        assert(library.status.contains("未读回校验") == (mode == .skip))
+        assert(library.problem == nil)
+      }
+    }
+
+    let image = SessionImage(url: a, blocks: 1, items: [
+      RecordedItem(path: first.device, digest: Data(SHA256.hash(data: try Data(contentsOf: a))))
+    ])
+    try image.verify(on: first.mount!)
+    try Data("changed".utf8).write(to: a)
+    let fileCheck = BurnOptions(verification: .files, eject: true)
+    let mismatch = fileCheck.afterRecording(
+      remount: { first }, verifyFiles: { try image.verify(on: $0.mount!) },
+      ejectMedia: { _ in fatalError("校验失败后不应弹出") })
+    guard case .verificationFailed(let reason) = mismatch, reason.contains("SHA-256") else {
+      fatalError("未检测到文件被修改")
+    }
+    let failedEject = fileCheck.afterRecording(
+      remount: { remounted }, verifyFiles: { _ in }, ejectMedia: { _ in "光驱忙" })
+    let timeout = fileCheck.afterRecording(
+      remount: { throw DiscError("超时") }, verifyFiles: { _ in fatalError() },
+      ejectMedia: { _ in fatalError() })
+    let failures: [(Verification, BurnOutcome)] = [
+      (.files, failedEject), (.files, mismatch), (.files, timeout),
+      (.sectors, .verificationFailed("短读")), (.skip, .ejectFailed(nil, "光驱忙"))
+    ]
+    for (mode, outcome) in failures {
+      let library = Library()
+      library.updateDiscs([first, second])
+      library.select(second.id)
+      library.add([b])
+      library.select(first.id)
+      library.add([a])
+      library.queueSelection = [a]
+      library.open(nil)
+      library.finishBurn(on: first, verification: mode, outcome: outcome)
+      if case .ejectFailed(let mounted, _) = outcome {
+        assert(library.selected == mounted?.id && library.problem?.contains("光驱忙") == true)
+      } else {
+        assert(library.selected == nil && !library.status.contains(mode.completion))
+      }
+      assert(library.problem != nil && library.status.contains("写入完成"))
+      assert(library.pending(for: first).isEmpty && library.pending(for: second).map(\.url) == [b])
+      assert(library.queueSelection.isEmpty && !library.queueTab)
+    }
+    print("通过：三档校验与弹盘的六种组合、文件摘要不一致、挂载超时、弹出失败和队列隔离")
   }
 }

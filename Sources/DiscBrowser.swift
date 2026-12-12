@@ -4,6 +4,8 @@ import UniformTypeIdentifiers
 struct DiscBrowser: View {
   @ObservedObject var model: Library
   let disc: Disc
+  @AppStorage("ejectAfterWriting") private var ejectAfterWriting = true
+  @AppStorage("verification") private var verification = Verification.skip
   @State private var hovering = false
   private var rows: [Row] { model.queueTab ? model.queue : model.entries }
 
@@ -51,8 +53,20 @@ struct DiscBrowser: View {
           .font(.callout).foregroundStyle(.secondary).lineLimit(2)
         Spacer()
         if disc.writable {
-          Button("追加写入…") { model.burn() }
+          Picker("写入校验", selection: $verification) {
+            ForEach(Verification.allCases, id: \.self) { mode in
+              Text(mode.title).tag(mode)
+            }
+          }
+          .pickerStyle(.menu).labelsHidden().frame(width: 102)
+          .help(verification.explanation).disabled(model.busy)
+          Toggle("写入后弹出光盘", isOn: $ejectAfterWriting)
+            .toggleStyle(.checkbox).fixedSize().disabled(model.busy)
+          Button("追加写入…") {
+            model.burn(BurnOptions(verification: verification, eject: ejectAfterWriting))
+          }
             .buttonStyle(ActionStyle(primary: true))
+            .fixedSize()
             .disabled(model.busy || model.queue.isEmpty)
         }
       }.frame(height: 66)
